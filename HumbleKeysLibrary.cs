@@ -260,6 +260,14 @@ namespace HumbleKeys
 
                                         break;
                                     }
+                                    case UnredeemableMethodology.Hide:
+                                    {
+                                        game.TagIds.Remove(unredeemedTag.Id);
+                                        if (!game.TagIds.Contains(unredeemableTag.Id)) game.TagIds.Add(unredeemableTag.Id);
+                                        HideGame(game);
+                                        PlayniteApi.Database.Games.Update(game);
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -314,11 +322,29 @@ namespace HumbleKeys
                                 }
                             }
 
+                            // Keys past their redemption deadline follow "Unredeemable key handling" on every import,
+                            // not only when their tags change: Delete keeps them out of the library, Hide hides them.
+                            if (tpkd.is_expired && unredeemableMethod == UnredeemableMethodology.Delete)
+                            {
+                                if (alreadyImported != null && PlayniteApi.Database.Games.Remove(alreadyImported))
+                                {
+                                    removedGames.Add(alreadyImported);
+                                }
+                                continue;
+                            }
+                            var hideExpired = tpkd.is_expired && unredeemableMethod == UnredeemableMethodology.Hide;
+                            if (hideExpired && alreadyImported != null && HideGame(alreadyImported))
+                            {
+                                PlayniteApi.Database.Games.Update(alreadyImported);
+                            }
+
                             if (alreadyImported == null)
                             {
                                 if (!Settings.IgnoreRedeemedKeys || (Settings.IgnoreRedeemedKeys && !IsKeyPresent(tpkd)))
                                 {
-                                    importedGames.Add(ImportNewGame(tpkd, humbleChoiceTag));
+                                    var newGame = ImportNewGame(tpkd, humbleChoiceTag);
+                                    if (hideExpired && HideGame(newGame)) PlayniteApi.Database.Games.Update(newGame);
+                                    importedGames.Add(newGame);
                                 }
                             }
                             else
@@ -350,7 +376,9 @@ namespace HumbleKeys
                                         switch (unredeemableMethod)
                                         {
                                             case UnredeemableMethodology.Tag:
+                                            case UnredeemableMethodology.Hide:
                                             {
+                                                if (unredeemableMethod == UnredeemableMethodology.Hide) HideGame(alreadyImported);
                                                 PlayniteApi.Database.Games.Update(alreadyImported);
                                                 PlayniteApi.Notifications.Add(
                                                     new NotificationMessage("HumbleKeysLibraryUpdate_" + alreadyImported.Id,
