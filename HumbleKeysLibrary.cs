@@ -1,5 +1,6 @@
-using Playnite;
+﻿using Playnite;
 using Playnite.SDK;
+using Playnite.SDK.Data;
 using Playnite.SDK.Models;
 using Playnite.SDK.Plugins;
 using System;
@@ -9,6 +10,7 @@ using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Controls;
 using HumbleKeys.Extensions;
@@ -23,15 +25,29 @@ namespace HumbleKeys
         #region === Constants ================
         private static readonly ILogger logger = LogManager.GetLogger();
         private const string dbImportMessageId = "humblekeyslibImportError";
-        private const string humblePurchaseUrlMask = @"https://www.humblebundle.com/downloads?key={0}";
+        private const string humblePurchaseUrlMask = @"https://www.humblebundle.com/home/library/{0}";
         private const string REDEEMED_STR = "Key: Redeemed";
         private const string UNREDEEMED_STR = "Key: Unredeemed";
         private const string UNREDEEMABLE_STR = "Key: Unredeemable";
-        private static readonly string[] PAST_TAGS = { REDEEMED_STR, UNREDEEMED_STR, UNREDEEMABLE_STR, "Redeemed", "Unredeemed", "Unredeemable"};
+        private const string GIFTED_STR = "Key: Gifted";
+        private static readonly string[] PAST_TAGS = { REDEEMED_STR, UNREDEEMED_STR, UNREDEEMABLE_STR, GIFTED_STR, "Redeemed", "Unredeemed", "Unredeemable"};
         private const string HUMBLE_KEYS_SRC_NAME = "Humble Keys";
+        private static readonly Regex NewGameIdRegex = new Regex("^[0-9a-f-]{36}_[0-9a-f-]{36}$", RegexOptions.Compiled);
         private const string HUMBLE_KEYS_PLATFORM_NAME = "Humble Key: ";
         private const string NINTENDO_SWITCH = "nintendo_switch";
         private const string PC_WINDOWS = "pc_windows";
+        private const string DRM_FREE_STR = "Humble: DRM-free";
+        private const string HUMBLE_SRC_NAME = "Humble";
+        private const string DRM_FREE_GAMEID_PREFIX = "drmfree_";
+        private const string DRM_FREE_CACHE_FILE = "drmfree-platforms.json";
+        // Humble download platform -> Playnite platform specification id. Anything else (ebook, audio, video,
+        // android, ...) is not a PC game and is not imported.
+        private static readonly Dictionary<string, string> DrmFreePlatformSpecs = new Dictionary<string, string>
+        {
+            ["windows"] = "pc_windows",
+            ["mac"] = "macintosh",
+            ["linux"] = "pc_linux",
+        };
         #endregion
 
         #region === Variables ================
@@ -48,7 +64,7 @@ namespace HumbleKeys
             {
                 if (humbleApi != null) return humbleApi;
                 
-                var view = PlayniteApi.WebViews.CreateOffscreenView(new WebViewSettings { JavaScriptEnabled = false });
+                var view = PlayniteApi.WebViews.CreateOffscreenView(new WebViewSettings { JavaScriptEnabled = true });
                 humbleApi = new HumbleKeysAccountClient(view,
                     new HumbleKeysAccountClientSettings
                     {
@@ -79,7 +95,7 @@ namespace HumbleKeys
 
         private void OnSettingsOnPropertyChanged(object sender, PropertyChangedEventArgs e)
         {
-            humbleApi.Dispose();
+            humbleApi?.Dispose();
             humbleApi = null;
         }
 
@@ -103,12 +119,14 @@ namespace HumbleKeys
 
             try
             {
-                var orderKeys = HumbleApi.GetLibraryKeys();
-                var orders = ScrapeOrders(orderKeys, args.CancelToken);
-                //var orderDictionary = orders.ToDictionary(order => order.gamekey, order => order);
-                //var selectedTpkds = SelectTpkds(orderDictionary);
-                //logger.Trace("ImportGames: Selected Tpkds Count = " + selectedTpkds.Count());
-                ProcessOrders(orders, orderKeys, ref importedGames, ref removedGames);
+                var platformCache = Settings.ImportDrmFree ? LoadDrmFreeCache() : null;
+                var library = HumbleApi.GetLibrary(Settings.ImportChoiceKeys, Settings.ImportDrmFree, platformCache, args.CancelToken);
+                ProcessOrders(library.Orders, ref importedGames, ref removedGames);
+                if (Settings.ImportDrmFree)
+                {
+                    SaveDrmFreeCache(platformCache);
+                    ProcessDrmFree(library.DrmFree, importedGames);
+                }
             }
             catch (Exception e)
             {
@@ -132,7 +150,7 @@ namespace HumbleKeys
             }
 
             logger.Trace($"ImportGames: Imported {importedGames.Count} games, Removed {removedGames.Count} games");
-            humbleApi.Dispose();
+            humbleApi?.Dispose();
             humbleApi = null;
             return importedGames;
         }
@@ -151,22 +169,24 @@ namespace HumbleKeys
             yield return importProgress;
         }
 
-        private IEnumerable<Order> ScrapeOrders(List<string> orderKeys, CancellationToken cancellationToken = default)
-        {
-            logger.Trace($"ScrapeOrders: Keys Count = {orderKeys.Count}" );
-            return HumbleApi.GetOrders(orderKeys, Settings.ImportChoiceKeys, cancellationToken);
-        }
-
         /// <summary>
         /// Adds all keys from @tpkds
         /// an Order may be a single purchase, a bundle purchase or a monthly subscription
         /// </summary>
         /// <param name="orders"></param>
-        /// <param name="orderKeys"></param>
         /// <param name="importedGames">List of Games added from orders</param>
         /// <param name="removedGames">List of Games removed from orders due to settings</param>
-        private void ProcessOrders(IEnumerable<Order> orders, List<string> orderKeys, ref List<Game> importedGames, ref List<Game> removedGames)
+        private void ProcessOrders(List<Order> orders, ref List<Game> importedGames, ref List<Game> removedGames)
         {
+            // Games this plugin imported from the old Humble API (GameId "{machine_name}_{gamekey}"), by name, oldest first.
+            // The new site shares no id with the old API, so a key with the same name takes over the old entry
+            // (new GameId, current status): play data, tags and edits survive and nothing is imported twice.
+            var legacyByName = PlayniteApi.Database.Games
+                .Where(g => g.PluginId == Id && g.GameId != null && !NewGameIdRegex.IsMatch(g.GameId)
+                            && !g.GameId.StartsWith(DRM_FREE_GAMEID_PREFIX, StringComparison.Ordinal))
+                .GroupBy(g => NormalizeName(g.Name))
+                .ToDictionary(g => g.Key, g => new Queue<Game>(g.OrderBy(x => x.Added ?? DateTime.MaxValue)));
+            var adoptedNames = new HashSet<string>();
             var redeemedTag = PlayniteApi.Database.Tags.Add(REDEEMED_STR);
             var unredeemedTag = PlayniteApi.Database.Tags.Add(UNREDEEMED_STR);
             var unredeemableTag = PlayniteApi.Database.Tags.Add(UNREDEEMABLE_STR);
@@ -260,6 +280,14 @@ namespace HumbleKeys
 
                                         break;
                                     }
+                                    case UnredeemableMethodology.Hide:
+                                    {
+                                        game.TagIds.Remove(unredeemedTag.Id);
+                                        if (!game.TagIds.Contains(unredeemableTag.Id)) game.TagIds.Add(unredeemableTag.Id);
+                                        HideGame(game);
+                                        PlayniteApi.Database.Games.Update(game);
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -276,12 +304,67 @@ namespace HumbleKeys
                             }
 
                             var alreadyImported = PlayniteApi.Database.Games.FirstOrDefault(game => game.GameId == gameId && game.PluginId == Id);
+                            if (alreadyImported == null) alreadyImported = AdoptByKeyId(tpkd, gameId);
+                            var nameKey = NormalizeName(tpkd.human_name);
+                            if (legacyByName.TryGetValue(nameKey, out var legacyQueue) && legacyQueue.Count > 0)
+                            {
+                                var legacy = legacyQueue.Dequeue();
+                                adoptedNames.Add(nameKey);
+                                if (alreadyImported != null && alreadyImported.Id != legacy.Id)
+                                {
+                                    PlayniteApi.Database.Games.Remove(alreadyImported);
+                                    removedGames.Add(alreadyImported);
+                                    logger.Info($"Merged duplicate '{alreadyImported.Name}' into the entry imported {legacy.Added:yyyy-MM-dd}");
+                                }
+                                legacy.GameId = gameId;
+                                PlayniteApi.Database.Games.Update(legacy);
+                                alreadyImported = legacy;
+                            }
+
+                            // A gifted key isn't yours any more: update an entry that already exists, never add one.
+                            if (tpkd.is_gifted && alreadyImported == null) continue;
+                            // An existing entry for a key that was gifted follows "Gifted key handling": Tag (default)
+                            // keeps it with the "Key: Gifted" tag, Hide also hides it, Delete removes it.
+                            if (tpkd.is_gifted)
+                            {
+                                var giftedMethod = (GiftedKeyMethodology)Settings.GiftedKeyHandling;
+                                if (giftedMethod == GiftedKeyMethodology.Delete)
+                                {
+                                    if (PlayniteApi.Database.Games.Remove(alreadyImported))
+                                    {
+                                        removedGames.Add(alreadyImported);
+                                    }
+                                    continue;
+                                }
+                                if (giftedMethod == GiftedKeyMethodology.Hide && HideGame(alreadyImported))
+                                {
+                                    PlayniteApi.Database.Games.Update(alreadyImported);
+                                }
+                            }
+
+                            // Keys past their redemption deadline follow "Unredeemable key handling" on every import,
+                            // not only when their tags change: Delete keeps them out of the library, Hide hides them.
+                            if (tpkd.is_expired && unredeemableMethod == UnredeemableMethodology.Delete)
+                            {
+                                if (alreadyImported != null && PlayniteApi.Database.Games.Remove(alreadyImported))
+                                {
+                                    removedGames.Add(alreadyImported);
+                                }
+                                continue;
+                            }
+                            var hideExpired = tpkd.is_expired && unredeemableMethod == UnredeemableMethodology.Hide;
+                            if (hideExpired && alreadyImported != null && HideGame(alreadyImported))
+                            {
+                                PlayniteApi.Database.Games.Update(alreadyImported);
+                            }
 
                             if (alreadyImported == null)
                             {
                                 if (!Settings.IgnoreRedeemedKeys || (Settings.IgnoreRedeemedKeys && !IsKeyPresent(tpkd)))
                                 {
-                                    importedGames.Add(ImportNewGame(tpkd, humbleChoiceTag));
+                                    var newGame = ImportNewGame(tpkd, humbleChoiceTag);
+                                    if (hideExpired && HideGame(newGame)) PlayniteApi.Database.Games.Update(newGame);
+                                    importedGames.Add(newGame);
                                 }
                             }
                             else
@@ -313,7 +396,9 @@ namespace HumbleKeys
                                         switch (unredeemableMethod)
                                         {
                                             case UnredeemableMethodology.Tag:
+                                            case UnredeemableMethodology.Hide:
                                             {
+                                                if (unredeemableMethod == UnredeemableMethodology.Hide) HideGame(alreadyImported);
                                                 PlayniteApi.Database.Games.Update(alreadyImported);
                                                 PlayniteApi.Notifications.Add(
                                                     new NotificationMessage("HumbleKeysLibraryUpdate_" + alreadyImported.Id,
@@ -370,7 +455,7 @@ namespace HumbleKeys
                     currentOrderIndex++;
                     if (importProgress == null) continue;
                     
-                    importProgress.ProgressValue = ((float)currentOrderIndex / orderKeys.Count) * 100;
+                    importProgress.ProgressValue = ((float)currentOrderIndex / Math.Max(1, orders.Count)) * 100;
                 }
 
                 if (importProgress == null) return;
@@ -559,7 +644,7 @@ namespace HumbleKeys
         {
             var recordChanged = false;
 
-            if (tpkd.key_type == "nintendo_direct")
+            if (tpkd.key_type == "nintendo_direct" || tpkd.key_type == "nintendo")
             {
                 // Add "Nintendo Switch" for all Nintendo keys
                 if (Settings.AddPlatformNintendo)
@@ -671,12 +756,149 @@ namespace HumbleKeys
         }
 
         #region === Helper Methods ============
+        #region === DRM-free (read-only) ================
+        /// <summary>
+        /// Lists DRM-free PC games in Playnite: one entry per content entitlement with Windows, Mac or Linux
+        /// downloads, source "Humble", tag "Humble: DRM-free", a link to its library page and its platforms.
+        /// Nothing is downloaded or installed. Existing entries only get their platforms brought up to date, so
+        /// edits, play time and tags survive. Entries are never removed: a purchase doesn't leave a library.
+        /// </summary>
+        private void ProcessDrmFree(List<DrmFreeItem> items, List<Game> importedGames)
+        {
+            if (items == null || items.Count == 0) return;
+            var drmFreeTag = PlayniteApi.Database.Tags.Add(DRM_FREE_STR);
+            var tagMethod = (TagMethodology)Settings.TagWithBundleName;
+            int added = 0, updated = 0, skipped = 0;
+
+            PlayniteApi.Database.BeginBufferUpdate();
+            try
+            {
+                foreach (var item in items)
+                {
+                    var specs = item.Platforms
+                        .Where(DrmFreePlatformSpecs.ContainsKey)
+                        .Select(p => DrmFreePlatformSpecs[p])
+                        .Distinct()
+                        .ToList();
+                    if (specs.Count == 0) { skipped++; continue; }
+
+                    var gameId = DRM_FREE_GAMEID_PREFIX + item.Id;
+                    var platformIds = specs
+                        .Select(spec => PlayniteApi.Database.Platforms.FirstOrDefault(p => p.SpecificationId == spec))
+                        .Where(p => p != null)
+                        .Select(p => p.Id)
+                        .ToList();
+
+                    var existing = PlayniteApi.Database.Games.FirstOrDefault(g => g.PluginId == Id && g.GameId == gameId);
+                    if (existing != null)
+                    {
+                        EnsurePlatformList(existing);
+                        var missing = platformIds.Where(id => !existing.PlatformIds.Contains(id)).ToList();
+                        if (missing.Count > 0)
+                        {
+                            existing.PlatformIds.AddRange(missing);
+                            PlayniteApi.Database.Games.Update(existing);
+                            updated++;
+                        }
+                        continue;
+                    }
+
+                    var tags = new HashSet<MetadataProperty> { new MetadataNameProperty(DRM_FREE_STR) };
+                    if (tagMethod == TagMethodology.All && !string.IsNullOrWhiteSpace(item.Bundle))
+                    {
+                        tags.Add(new MetadataNameProperty($"Bundle: {item.Bundle}"));
+                    }
+                    var gameInfo = new GameMetadata
+                    {
+                        Name = item.Title,
+                        GameId = gameId,
+                        Source = new MetadataNameProperty(HUMBLE_SRC_NAME),
+                        Tags = tags,
+                        Platforms = new HashSet<MetadataProperty>(specs.Select(spec => new MetadataSpecProperty(spec))),
+                        IsInstalled = false,
+                    };
+                    if (Settings.AddLinks)
+                    {
+                        gameInfo.Links = new List<Link> { new Link("Humble Library", HumbleKeysAccountClient.ContentUrlPrefix + item.Id) };
+                    }
+                    importedGames.Add(PlayniteApi.Database.ImportGame(gameInfo, this));
+                    added++;
+                }
+            }
+            finally
+            {
+                PlayniteApi.Database.EndBufferUpdate();
+            }
+            logger.Info($"DRM-free: {added} added, {updated} updated, {skipped} skipped (not a Windows, Mac or Linux download, or unreadable) of {items.Count}");
+        }
+
+        private string DrmFreeCachePath => Path.Combine(GetPluginUserDataPath(), DRM_FREE_CACHE_FILE);
+
+        /// <summary>Platforms already read from content pages, by entitlement id. A purchase's platforms rarely change.</summary>
+        private Dictionary<string, List<string>> LoadDrmFreeCache()
+        {
+            try
+            {
+                if (File.Exists(DrmFreeCachePath))
+                {
+                    return Serialization.FromJsonFile<Dictionary<string, List<string>>>(DrmFreeCachePath)
+                           ?? new Dictionary<string, List<string>>();
+                }
+            }
+            catch (Exception e) { logger.Warn(e, "DRM-free platform cache unreadable; starting a new one"); }
+            return new Dictionary<string, List<string>>();
+        }
+
+        private void SaveDrmFreeCache(Dictionary<string, List<string>> cache)
+        {
+            if (cache == null) return;
+            try
+            {
+                Directory.CreateDirectory(GetPluginUserDataPath());
+                File.WriteAllText(DrmFreeCachePath, Serialization.ToJson(cache));
+            }
+            catch (Exception e) { logger.Warn(e, "DRM-free platform cache could not be saved"); }
+        }
+        #endregion
+
         private static string GetGameId(Order.TpkdDict.Tpk tpk) => $"{tpk.machine_name}_{tpk.gamekey}";
+
+        /// <summary>
+        /// A key keeps its id when Humble lists it under another product, as when a Choice month's games move from
+        /// its group page to the Purchased tab. The entry imported under the old GameId takes the new one, so the
+        /// game isn't imported twice.
+        /// </summary>
+        private Game AdoptByKeyId(Order.TpkdDict.Tpk tpk, string gameId)
+        {
+            if (!NewGameIdRegex.IsMatch(gameId)) return null;
+            var prefix = tpk.machine_name + "_";
+            var game = PlayniteApi.Database.Games.FirstOrDefault(g =>
+                g.PluginId == Id && g.GameId != null && g.GameId.StartsWith(prefix, StringComparison.Ordinal));
+            if (game == null) return null;
+            logger.Info($"'{game.Name}' moved from {game.GameId} to {gameId}");
+            game.GameId = gameId;
+            PlayniteApi.Database.Games.Update(game);
+            return game;
+        }
         private static Link MakeLink(string gameKey) => new Link("Humble Purchase URL", string.Format(humblePurchaseUrlMask, gameKey) );
+        private static string NormalizeName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return string.Empty;
+            var n = System.Net.WebUtility.HtmlDecode(name).ToLowerInvariant().Replace("&", "and");
+            return Regex.Replace(n, "[^a-z0-9]", "");
+        }
         private static bool IsKeyNull(Order.TpkdDict.Tpk t) => t?.redeemed_key_val == null;
         private static bool IsKeyPresent(Order.TpkdDict.Tpk t) => !IsKeyNull(t);
+        /// <summary>Hides a game; returns true if it wasn't hidden yet. Never un-hides, so a game the user hid stays hidden.</summary>
+        private static bool HideGame(Game game)
+        {
+            if (game == null || game.Hidden) return false;
+            game.Hidden = true;
+            return true;
+        }
         private static string GetOrderRedemptionTagState(Order.TpkdDict.Tpk t)
         {
+            if (t.is_gifted) return GIFTED_STR;
             if (t.is_expired) return UNREDEEMABLE_STR;
             return IsKeyPresent(t) ? REDEEMED_STR : UNREDEEMED_STR;
         }

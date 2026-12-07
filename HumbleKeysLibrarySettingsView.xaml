@@ -76,6 +76,11 @@
 						Content="Import Choice Games"
 						Name="ImportChoiceKeys"
 						ToolTip="When checked, Humble Keys Library will import Humble Choice games for months that the User is subscribed for." Unchecked="ImportChoiceKeys_OnUnchecked"/>
+            <CheckBox Margin="0,10,0,0"
+						IsChecked="{Binding ImportDrmFree}"
+						Content="Import DRM-free games (read-only)"
+						Name="ImportDrmFree"
+						ToolTip="When checked, DRM-free games with Windows, Mac or Linux downloads are listed in Playnite with the source 'Humble' and the tag 'Humble: DRM-free'. Books, audio, video and Android-only items are skipped. Nothing is downloaded or installed. The first import reads one page per DRM-free item, so it can take several minutes; later imports only read new purchases."/>
             <Grid Margin="0 10 0 0" Width="Auto">
 				<Grid.ColumnDefinitions>
 					<ColumnDefinition Width="Auto"></ColumnDefinition>
@@ -116,6 +121,24 @@
                           Grid.Column="1" ToolTip="{DynamicResource LOCHumbleKeysUnredeemableKeyHandlingTip}">
                     <ComboBoxItem Tag="0" ToolTip="Create only Tags for games that cannot be redeemed">Tag</ComboBoxItem>
                     <ComboBoxItem Tag="1" ToolTip="Delete games that cannot be redeemed">Delete</ComboBoxItem>
+                    <ComboBoxItem Tag="2" ToolTip="Tag and hide games that cannot be redeemed">Hide</ComboBoxItem>
+                </ComboBox>
+			</Grid>
+            <Grid Margin="0 10 0 0" Width="Auto">
+				<Grid.ColumnDefinitions>
+					<ColumnDefinition Width="Auto"></ColumnDefinition>
+					<ColumnDefinition Width="Auto"></ColumnDefinition>
+                </Grid.ColumnDefinitions>
+				<TextBlock
+					Name="GiftedKeyHandlingLabel" VerticalAlignment="Center"
+                    Text="Gifted key handling:"
+					ToolTip="{DynamicResource LOCHumbleKeysGiftedKeyHandlingTip}"
+					Grid.Column="0"/>
+                <ComboBox Margin="10 0 0 0" Name="GiftedKeyValues" SelectedValuePath="Tag" SelectedValue="{Binding GiftedKeyHandling, Mode=TwoWay}"
+                          Grid.Column="1" ToolTip="{DynamicResource LOCHumbleKeysGiftedKeyHandlingTip}">
+                    <ComboBoxItem Tag="0" ToolTip="Keep games whose key you gifted, tagged 'Key: Gifted'">Tag</ComboBoxItem>
+                    <ComboBoxItem Tag="1" ToolTip="Tag and hide games whose key you gifted">Hide</ComboBoxItem>
+                    <ComboBoxItem Tag="2" ToolTip="Delete games whose key you gifted">Delete</ComboBoxItem>
                 </ComboBox>
 			</Grid>
 			<CheckBox Margin="0,10,0,0"
