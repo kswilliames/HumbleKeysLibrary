@@ -624,7 +624,7 @@ namespace HumbleKeys
         {
             var recordChanged = false;
 
-            if (tpkd.key_type == "nintendo_direct")
+            if (tpkd.key_type == "nintendo_direct" || tpkd.key_type == "nintendo")
             {
                 // Add "Nintendo Switch" for all Nintendo keys
                 if (Settings.AddPlatformNintendo)
