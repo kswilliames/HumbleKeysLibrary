@@ -213,6 +213,43 @@ namespace HumbleKeys.Services
 
         public const string SubscriptionCategory = "subscriptioncontent";
 
+        public const string DrmFreeType = "download_drm_free";
+
+        /// <summary>
+        /// DRM-free download entitlements on the Purchased tab. The list carries only the title and bundle; which
+        /// platforms the downloads are for is only on each item's content page (see PlatformsFromContentPage).
+        /// </summary>
+        public static List<DrmFreeItem> DrmFreeItems(IEnumerable<JObject> results) =>
+            results.Where(r => string.Equals((string)r["itemType"], "content-entitlement", StringComparison.Ordinal)
+                               && string.Equals((string)r["type"], DrmFreeType, StringComparison.Ordinal)
+                               && !string.IsNullOrEmpty((string)r["id"]))
+                .GroupBy(r => (string)r["id"])
+                .Select(g => g.First())
+                .Select(r => new DrmFreeItem
+                {
+                    Id = (string)r["id"],
+                    Title = (string)r["title"] ?? string.Empty,
+                    Bundle = Str(r["subTitle"]) == "$undefined" ? null : Str(r["subTitle"]),
+                })
+                .ToList();
+
+        /// <summary>
+        /// The download platforms on a content page (/home/library/content/&lt;id&gt;). The page embeds the same
+        /// userLibraryItem as a Choice month's group page; its DRM-free entitlement lists one download per platform.
+        /// Returns null when the page can't be read. Download URLs are never read.
+        /// </summary>
+        public static List<string> PlatformsFromContentPage(string html)
+        {
+            if (!TryParseGroupPage(html, out var item)) return null;
+            return (item["entitlements"]?["downloads"] as JArray ?? new JArray())
+                .OfType<JObject>()
+                .SelectMany(d => (d["downloads"] as JArray ?? new JArray()).OfType<JObject>())
+                .Select(d => ((string)d["platform"] ?? string.Empty).Trim().ToLowerInvariant())
+                .Where(p => p.Length > 0)
+                .Distinct()
+                .ToList();
+        }
+
         static string Str(JToken t) => t == null || t.Type == JTokenType.Null ? null : t.ToString();
 
         static bool IsPast(string isoDate, DateTime nowUtc)

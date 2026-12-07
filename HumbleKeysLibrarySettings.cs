@@ -57,6 +57,8 @@ namespace HumbleKeys
         public int RedemptionStore { get; set; } = (int)RedemptionStoreType.Source;
         public bool AddLinks { get; set; } = true;
         public bool ImportChoiceKeys { get; set; } = false;
+        /// <summary>List DRM-free games (Windows, Mac, Linux downloads) in Playnite. Read-only: nothing is downloaded.</summary>
+        public bool ImportDrmFree { get; set; } = false;
         public int TagWithBundleName { get; set; } = (int)TagMethodology.None;
         public int UnredeemableKeyHandling { get; set; } = (int)UnredeemableMethodology.Tag;
         public int GiftedKeyHandling { get; set; } = (int)GiftedKeyMethodology.Tag;

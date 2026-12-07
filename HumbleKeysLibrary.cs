@@ -1,5 +1,6 @@
 ﻿using Playnite;
 using Playnite.SDK;
+using Playnite.SDK.Data;
 using Playnite.SDK.Models;
 using Playnite.SDK.Plugins;
 using System;
@@ -35,6 +36,18 @@ namespace HumbleKeys
         private const string HUMBLE_KEYS_PLATFORM_NAME = "Humble Key: ";
         private const string NINTENDO_SWITCH = "nintendo_switch";
         private const string PC_WINDOWS = "pc_windows";
+        private const string DRM_FREE_STR = "Humble: DRM-free";
+        private const string HUMBLE_SRC_NAME = "Humble";
+        private const string DRM_FREE_GAMEID_PREFIX = "drmfree_";
+        private const string DRM_FREE_CACHE_FILE = "drmfree-platforms.json";
+        // Humble download platform -> Playnite platform specification id. Anything else (ebook, audio, video,
+        // android, ...) is not a PC game and is not imported.
+        private static readonly Dictionary<string, string> DrmFreePlatformSpecs = new Dictionary<string, string>
+        {
+            ["windows"] = "pc_windows",
+            ["mac"] = "macintosh",
+            ["linux"] = "pc_linux",
+        };
         #endregion
 
         #region === Variables ================
@@ -106,8 +119,14 @@ namespace HumbleKeys
 
             try
             {
-                var orders = HumbleApi.GetLibraryOrders(Settings.ImportChoiceKeys, args.CancelToken);
-                ProcessOrders(orders, ref importedGames, ref removedGames);
+                var platformCache = Settings.ImportDrmFree ? LoadDrmFreeCache() : null;
+                var library = HumbleApi.GetLibrary(Settings.ImportChoiceKeys, Settings.ImportDrmFree, platformCache, args.CancelToken);
+                ProcessOrders(library.Orders, ref importedGames, ref removedGames);
+                if (Settings.ImportDrmFree)
+                {
+                    SaveDrmFreeCache(platformCache);
+                    ProcessDrmFree(library.DrmFree, importedGames);
+                }
             }
             catch (Exception e)
             {
@@ -163,7 +182,8 @@ namespace HumbleKeys
             // The new site shares no id with the old API, so a key with the same name takes over the old entry
             // (new GameId, current status): play data, tags and edits survive and nothing is imported twice.
             var legacyByName = PlayniteApi.Database.Games
-                .Where(g => g.PluginId == Id && g.GameId != null && !NewGameIdRegex.IsMatch(g.GameId))
+                .Where(g => g.PluginId == Id && g.GameId != null && !NewGameIdRegex.IsMatch(g.GameId)
+                            && !g.GameId.StartsWith(DRM_FREE_GAMEID_PREFIX, StringComparison.Ordinal))
                 .GroupBy(g => NormalizeName(g.Name))
                 .ToDictionary(g => g.Key, g => new Queue<Game>(g.OrderBy(x => x.Added ?? DateTime.MaxValue)));
             var adoptedNames = new HashSet<string>();
@@ -736,6 +756,111 @@ namespace HumbleKeys
         }
 
         #region === Helper Methods ============
+        #region === DRM-free (read-only) ================
+        /// <summary>
+        /// Lists DRM-free PC games in Playnite: one entry per content entitlement with Windows, Mac or Linux
+        /// downloads, source "Humble", tag "Humble: DRM-free", a link to its library page and its platforms.
+        /// Nothing is downloaded or installed. Existing entries only get their platforms brought up to date, so
+        /// edits, play time and tags survive. Entries are never removed: a purchase doesn't leave a library.
+        /// </summary>
+        private void ProcessDrmFree(List<DrmFreeItem> items, List<Game> importedGames)
+        {
+            if (items == null || items.Count == 0) return;
+            var drmFreeTag = PlayniteApi.Database.Tags.Add(DRM_FREE_STR);
+            var tagMethod = (TagMethodology)Settings.TagWithBundleName;
+            int added = 0, updated = 0, skipped = 0;
+
+            PlayniteApi.Database.BeginBufferUpdate();
+            try
+            {
+                foreach (var item in items)
+                {
+                    var specs = item.Platforms
+                        .Where(DrmFreePlatformSpecs.ContainsKey)
+                        .Select(p => DrmFreePlatformSpecs[p])
+                        .Distinct()
+                        .ToList();
+                    if (specs.Count == 0) { skipped++; continue; }
+
+                    var gameId = DRM_FREE_GAMEID_PREFIX + item.Id;
+                    var platformIds = specs
+                        .Select(spec => PlayniteApi.Database.Platforms.FirstOrDefault(p => p.SpecificationId == spec))
+                        .Where(p => p != null)
+                        .Select(p => p.Id)
+                        .ToList();
+
+                    var existing = PlayniteApi.Database.Games.FirstOrDefault(g => g.PluginId == Id && g.GameId == gameId);
+                    if (existing != null)
+                    {
+                        EnsurePlatformList(existing);
+                        var missing = platformIds.Where(id => !existing.PlatformIds.Contains(id)).ToList();
+                        if (missing.Count > 0)
+                        {
+                            existing.PlatformIds.AddRange(missing);
+                            PlayniteApi.Database.Games.Update(existing);
+                            updated++;
+                        }
+                        continue;
+                    }
+
+                    var tags = new HashSet<MetadataProperty> { new MetadataNameProperty(DRM_FREE_STR) };
+                    if (tagMethod == TagMethodology.All && !string.IsNullOrWhiteSpace(item.Bundle))
+                    {
+                        tags.Add(new MetadataNameProperty($"Bundle: {item.Bundle}"));
+                    }
+                    var gameInfo = new GameMetadata
+                    {
+                        Name = item.Title,
+                        GameId = gameId,
+                        Source = new MetadataNameProperty(HUMBLE_SRC_NAME),
+                        Tags = tags,
+                        Platforms = new HashSet<MetadataProperty>(specs.Select(spec => new MetadataSpecProperty(spec))),
+                        IsInstalled = false,
+                    };
+                    if (Settings.AddLinks)
+                    {
+                        gameInfo.Links = new List<Link> { new Link("Humble Library", HumbleKeysAccountClient.ContentUrlPrefix + item.Id) };
+                    }
+                    importedGames.Add(PlayniteApi.Database.ImportGame(gameInfo, this));
+                    added++;
+                }
+            }
+            finally
+            {
+                PlayniteApi.Database.EndBufferUpdate();
+            }
+            logger.Info($"DRM-free: {added} added, {updated} updated, {skipped} skipped (not a Windows, Mac or Linux download, or unreadable) of {items.Count}");
+        }
+
+        private string DrmFreeCachePath => Path.Combine(GetPluginUserDataPath(), DRM_FREE_CACHE_FILE);
+
+        /// <summary>Platforms already read from content pages, by entitlement id. A purchase's platforms rarely change.</summary>
+        private Dictionary<string, List<string>> LoadDrmFreeCache()
+        {
+            try
+            {
+                if (File.Exists(DrmFreeCachePath))
+                {
+                    return Serialization.FromJsonFile<Dictionary<string, List<string>>>(DrmFreeCachePath)
+                           ?? new Dictionary<string, List<string>>();
+                }
+            }
+            catch (Exception e) { logger.Warn(e, "DRM-free platform cache unreadable; starting a new one"); }
+            return new Dictionary<string, List<string>>();
+        }
+
+        private void SaveDrmFreeCache(Dictionary<string, List<string>> cache)
+        {
+            if (cache == null) return;
+            try
+            {
+                Directory.CreateDirectory(GetPluginUserDataPath());
+                File.WriteAllText(DrmFreeCachePath, Serialization.ToJson(cache));
+            }
+            catch (Exception e) { logger.Warn(e, "DRM-free platform cache could not be saved"); }
+        }
+        #endregion
+
         private static string GetGameId(Order.TpkdDict.Tpk tpk) => $"{tpk.machine_name}_{tpk.gamekey}";
 
         /// <summary>

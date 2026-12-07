@@ -56,6 +56,7 @@
       <DependentUpon>HumbleKeysLibrarySettingsView.xaml</DependentUpon>
     </Compile>
     <Compile Include="Models\ContentChoice.cs" />
+    <Compile Include="Models\DrmFreeItem.cs" />
     <Compile Include="Models\ChoiceMonthV2.cs" />
     <Compile Include="Models\ChoiceMonthV3.cs" />
     <Compile Include="Models\IChoiceMonth.cs" />

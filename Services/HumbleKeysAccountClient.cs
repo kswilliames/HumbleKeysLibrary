@@ -27,6 +27,7 @@ namespace HumbleKeys.Services
         private const string siteUrl = @"https://www.humblebundle.com";
         private const string libraryUrl = @"https://www.humblebundle.com/home/library";
         private const string groupUrlPrefix = @"https://www.humblebundle.com/home/library/group/";
+        public const string ContentUrlPrefix = @"https://www.humblebundle.com/home/library/content/";
         private static readonly Regex GroupIdRegex = new Regex("^[A-Za-z0-9-]+$", RegexOptions.Compiled);
         private const string sessionStatusUrl = @"https://www.humblebundle.com/api/auth/session-status";
         private const string loginRedirectMarker = "self-service/login/browser";
@@ -80,8 +81,27 @@ namespace HumbleKeys.Services
         /// <summary>
         /// Every purchase on the Purchased tab, one Order per product (bundle, Choice month, store purchase).
         /// </summary>
-        internal List<Order> GetLibraryOrders(bool includeChoiceMonths, CancellationToken cancellationToken = default)
+        internal List<Order> GetLibraryOrders(bool includeChoiceMonths, CancellationToken cancellationToken = default) =>
+            GetLibrary(includeChoiceMonths, false, null, cancellationToken).Orders;
+
+        /// <summary>What one import read from the Purchased tab.</summary>
+        internal class LibrarySnapshot
         {
+            public List<Order> Orders = new List<Order>();
+            /// <summary>DRM-free downloads with their platforms; empty unless asked for.</summary>
+            public List<DrmFreeItem> DrmFree = new List<DrmFreeItem>();
+        }
+
+        /// <summary>
+        /// Every purchase on the Purchased tab, one Order per product (bundle, Choice month, store purchase), and,
+        /// when includeDrmFree is set, every DRM-free download with its platforms. Platforms come from each item's
+        /// content page, read one at a time (Humble throttles parallel page loads) and kept in platformCache by
+        /// entitlement id, so later imports only read pages for new purchases.
+        /// </summary>
+        internal LibrarySnapshot GetLibrary(bool includeChoiceMonths, bool includeDrmFree,
+            IDictionary<string, List<string>> platformCache, CancellationToken cancellationToken = default)
+        {
+            var snapshot = new LibrarySnapshot();
             webView.NavigateAndWait(libraryUrl);
             var source = webView.GetPageSource() ?? string.Empty;
             if (source.Contains(loginRedirectMarker) || (webView.GetCurrentAddress() ?? string.Empty).Contains(loginRedirectMarker))
@@ -123,6 +143,27 @@ namespace HumbleKeys.Services
                         if (order != null) groupOrders.Add(order);
                     }
                 }
+
+                if (includeDrmFree)
+                {
+                    snapshot.DrmFree = HumbleLibraryParser.DrmFreeItems(results);
+                    var read = 0;
+                    foreach (var item in snapshot.DrmFree)
+                    {
+                        if (platformCache != null && platformCache.TryGetValue(item.Id, out var cached) && cached != null)
+                        {
+                            item.Platforms = cached;
+                            continue;
+                        }
+                        if (cancellationToken.IsCancellationRequested) break;
+                        if (read++ > 0) Thread.Sleep(500);
+                        var platforms = GetContentPlatforms(http, cookieHeader, item.Id);
+                        if (platforms == null) continue;
+                        item.Platforms = platforms;
+                        if (platformCache != null) platformCache[item.Id] = platforms;
+                    }
+                    logger.Info($"Humble library lists {snapshot.DrmFree.Count} DRM-free items; read {read} content pages");
+                }
             }
             logger.Info($"Humble library lists {results.Count} items");
 
@@ -132,7 +173,8 @@ namespace HumbleKeys.Services
             {
                 orders = orders.Where(o => o.product.category != HumbleLibraryParser.SubscriptionCategory).ToList();
             }
-            return orders;
+            snapshot.Orders = orders;
+            return snapshot;
         }
 
         /// <summary>
@@ -161,6 +203,32 @@ namespace HumbleKeys.Services
                 }
             }
             catch (Exception e) { logger.Warn(e, $"Humble Choice month {groupId} could not be read; skipped"); }
+            return null;
+        }
+
+        /// <summary>
+        /// The download platforms of one DRM-free item, from /home/library/content/&lt;id&gt;. Only the platform
+        /// names are read; download links are not. Returns null (and logs) when the page can't be read.
+        /// </summary>
+        static List<string> GetContentPlatforms(HttpClient http, string cookieHeader, string contentId)
+        {
+            if (string.IsNullOrEmpty(contentId) || !GroupIdRegex.IsMatch(contentId)) return null;
+            try
+            {
+                using (var request = new HttpRequestMessage(HttpMethod.Get, ContentUrlPrefix + contentId))
+                {
+                    request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+                    request.Headers.TryAddWithoutValidation("Accept", "text/html");
+                    using (var response = http.SendAsync(request).GetAwaiter().GetResult())
+                    {
+                        var html = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                        var platforms = response.IsSuccessStatusCode ? HumbleLibraryParser.PlatformsFromContentPage(html) : null;
+                        if (platforms != null) return platforms;
+                        logger.Warn($"Humble DRM-free item {contentId} could not be read (HTTP {(int)response.StatusCode}); skipped");
+                    }
+                }
+            }
+            catch (Exception e) { logger.Warn(e, $"Humble DRM-free item {contentId} could not be read; skipped"); }
             return null;
         }
 
