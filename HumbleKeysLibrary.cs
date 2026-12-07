@@ -51,7 +51,7 @@ namespace HumbleKeys
             {
                 if (humbleApi != null) return humbleApi;
                 
-                var view = PlayniteApi.WebViews.CreateOffscreenView(new WebViewSettings { JavaScriptEnabled = false });
+                var view = PlayniteApi.WebViews.CreateOffscreenView(new WebViewSettings { JavaScriptEnabled = true });
                 humbleApi = new HumbleKeysAccountClient(view,
                     new HumbleKeysAccountClientSettings
                     {
