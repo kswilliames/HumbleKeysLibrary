@@ -33,13 +33,11 @@ namespace HumbleKeys
         private const string HUMBLE_KEYS_SRC_NAME = "Humble Keys";
         private static readonly Regex NewGameIdRegex = new Regex("^[0-9a-f-]{36}_[0-9a-f-]{36}$", RegexOptions.Compiled);
         private const string HUMBLE_KEYS_PLATFORM_NAME = "Humble Key: ";
-        private const string NINTENDO_SWITCH = "nintendo_switch";
         private const string PC_WINDOWS = "pc_windows";
         #endregion
 
         #region === Variables ================
         private Platform winPlatform;
-        private Platform switchPlatform;
         private readonly KeyInfo humbleKeysSource = new KeyInfo { Name = "Unknown" };
         public override string Name => "Humble Keys";
         private SidebarItem importProgress;
@@ -175,7 +173,6 @@ namespace HumbleKeys
             var unredeemableMethod = (UnredeemableMethodology)Settings.UnredeemableKeyHandling;
 
             if (winPlatform == null) winPlatform = PlayniteApi.Database.Platforms.FirstOrDefault(platform => platform.SpecificationId == PC_WINDOWS);
-            if (switchPlatform == null) switchPlatform = PlayniteApi.Database.Platforms.FirstOrDefault(platform => platform.SpecificationId == NINTENDO_SWITCH);
 
             logger.Trace("ProcessOrders: DB begin update");
             string[] validMonthlyNames = { "Humble Monthly", "Humble Choice" };
@@ -624,15 +621,17 @@ namespace HumbleKeys
         {
             var recordChanged = false;
 
-            if (tpkd.key_type == "nintendo_direct")
+            if (tpkd.key_type == "nintendo_direct" || tpkd.key_type == "nintendo")
             {
-                // Add "Nintendo Switch" for all Nintendo keys
+                // Add the console the key is for, if it is known
                 if (Settings.AddPlatformNintendo)
                 {
-                    if (game.Platforms?.FirstOrDefault(platform => platform.SpecificationId == NINTENDO_SWITCH) == null)
+                    var specId = tpkd.NintendoPlatform();
+                    var nintendoPlatform = specId == null ? null : PlayniteApi.Database.Platforms.FirstOrDefault(platform => platform.SpecificationId == specId);
+                    if (nintendoPlatform != null && game.PlatformIds?.Contains(nintendoPlatform.Id) != true)
                     {
                         EnsurePlatformList(game);
-                        game.PlatformIds.Add(switchPlatform.Id);
+                        game.PlatformIds.Add(nintendoPlatform.Id);
                         recordChanged = true;
                     }
                 }

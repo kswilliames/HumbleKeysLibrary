@@ -84,6 +84,9 @@ namespace HumbleKeys
             ["blizzard"] = new KeyInfo { Name = "Battle.net", SourceName = "Battle.net" },
             ["epic_keyless"] = new KeyInfo { Name = "Epic keyless", SourceName = "Epic" },
             ["uplay"] = new KeyInfo { Name = "Ubisoft", SourceName = "Ubisoft Connect" },
+            // Key types Humble's redesigned library uses for these stores (seen in a live library, Dec 2026)
+            ["nintendo"] = new KeyInfo { Name = "Nintendo", SourceName = "Nintendo" },
+            ["gog_keyless"] = new KeyInfo { Name = "GOG keyless", SourceName = "GOG" },
         };
 
         [DontSerialize]
