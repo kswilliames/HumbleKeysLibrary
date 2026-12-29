@@ -30,6 +30,8 @@ You can install it via Playnite's built-in add-on browser or:
 ### Key Types
 Humble API lists key types in `tpkd_dict.all_tpks[n].key_type`, which corresponds to the services on which the key can be redeemed. Supported keys include:
 * `gog`
+* `gog_keyless`
+* `nintendo`
 * `nintendo_direct`
 * `origin` (EA app)
 * `origin_keyless`

@@ -35,5 +35,20 @@ namespace HumbleKeys.Extensions
             return new Link("Steam", string.Format(SteamSearchUrlMask, humanName.Replace(" ", "%2B")));
         }
 
+        /// <summary>
+        /// Playnite platform specification id for a Nintendo key, or null if unknown. "nintendo_direct" keys are
+        /// Switch keys; "nintendo" keys can be for any console, which only the title names ("Runbow - Wii U").
+        /// </summary>
+        public static string NintendoPlatform(this Order.TpkdDict.Tpk tpk)
+        {
+            if (tpk.key_type == "nintendo_direct") return "nintendo_switch";
+            var title = tpk.human_name ?? string.Empty;
+            if (title.Contains("Wii U")) return "nintendo_wiiu";
+            if (title.Contains("Nintendo 3DS")) return "nintendo_3ds";
+            if (title.Contains("Nintendo Switch 2")) return "nintendo_switch2";
+            if (title.Contains("Nintendo Switch")) return "nintendo_switch";
+            return null;
+        }
+
     }
 }

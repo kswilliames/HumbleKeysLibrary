@@ -1,72 +1,55 @@
-﻿using HumbleKeys.Models;
+using HumbleKeys.Models;
+using Newtonsoft.Json.Linq;
 using Playnite.SDK;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Reflection;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
-using Playnite.SDK.Data;
 
 namespace HumbleKeys.Services
 {
-    public class HumbleKeysAccountClient: IDisposable
+    /// <summary>
+    /// Talks to Humble's redesigned site (2026): Ory Kratos login on auth.humblebundle.com, session check at
+    /// /api/auth/session-status, and library data from the Purchased tab of /home/library. That tab loads through
+    /// the Next.js server action "filterUserLibrary" (a multipart POST), which lists every content entitlement
+    /// with its keys. The old JSON APIs (/api/v1/order, /api/v1/orders, /api/v1/user/order) are gone.
+    /// </summary>
+    public class HumbleKeysAccountClient : IDisposable
     {
         private static readonly ILogger logger = LogManager.GetLogger();
         private readonly IWebView webView;
-        private const string loginUrl = @"https://www.humblebundle.com/login?goto=%2Fhome%2Flibrary&qs=hmb_source%3Dnavbar";
-        private const string libraryUrl = @"https://www.humblebundle.com/home/library?hmb_source=navbar";
-        private const string logoutUrl = @"https://www.humblebundle.com/logout?goto=/";
-        private const string orderUrlMask = @"https://www.humblebundle.com/api/v1/order/{0}?all_tpkds=true";
+        private const string loginUrl = @"https://auth.humblebundle.com/self-service/login/browser?return_to=https%3A%2F%2Fwww.humblebundle.com%2Fhome%2Flibrary";
+        private const string siteUrl = @"https://www.humblebundle.com";
+        private const string libraryUrl = @"https://www.humblebundle.com/home/library";
+        private const string groupUrlPrefix = @"https://www.humblebundle.com/home/library/group/";
+        public const string ContentUrlPrefix = @"https://www.humblebundle.com/home/library/content/";
+        private static readonly Regex GroupIdRegex = new Regex("^[A-Za-z0-9-]+$", RegexOptions.Compiled);
+        private const string sessionStatusUrl = @"https://www.humblebundle.com/api/auth/session-status";
+        private const string loginRedirectMarker = "self-service/login/browser";
+        // Action id seen 2026-11-28. The id is looked up again in the page's scripts on every import, since a
+        // site update can change it.
+        private const string fallbackFilterActionId = "6079bbb226aa7e8fee3b907cb491f8919534afb7d2";
+        private const int pageSize = 200;
+        private const int maxPages = 200;
+        private static readonly Regex ChunkRegex = new Regex(@"/_next/static/chunks/[A-Za-z0-9_\-.~]+\.js", RegexOptions.Compiled);
+        private static readonly Regex FilterActionRegex = new Regex(@"createServerReference\)\(""([0-9a-f]{40,44})""[^)]{0,120}""filterUserLibrary""", RegexOptions.Compiled);
+        private static readonly string debugPath = Path.Combine(Path.GetTempPath(), "HumbleKeysDebug");
 
-        const string subscriptionCategory = @"subscriptioncontent";
-        readonly bool preferCache;
-        readonly string localCachePath;
         public HumbleKeysAccountClient(IWebView webView) { this.webView = webView; }
-        
-        public HumbleKeysAccountClient(IWebView webView, IHumbleKeysAccountClientSettings clientSettings) : this(webView)
-        {
-            localCachePath = Directory.Exists(clientSettings.CachePath) ? clientSettings.CachePath : new FileInfo(Assembly.GetExecutingAssembly().Location).DirectoryName;
 
-            preferCache = clientSettings.CacheEnabled;
-            // initialise folder structure for local cache
-            var cachePaths = new[] { "order", "membership/v2","membership/v3","membership" };
-            if (preferCache)
-            {
-                foreach (var cachePath in cachePaths)
-                {
-                    if (!Directory.Exists($"{localCachePath}\\{cachePath}"))
-                    {
-                        Directory.CreateDirectory($"{localCachePath}\\{cachePath}");
-                    }
-                }
-                logger.Info("Cache directories prepared");
-            }
-            /*else
-            {
-                File.Delete($"{localCachePath}\\gameKeys.json");
-                foreach (var cachePath in cachePaths)
-                {
-                    if (!Directory.Exists($"{localCachePath}\\{cachePath}")) continue;
-                    
-                    var cachedFiles = Directory.EnumerateFiles($"{localCachePath}\\{cachePath}");
-                    foreach (var cachedFile in cachedFiles)
-                    {
-                        File.Delete(cachedFile);
-                    }
-                    Directory.Delete($"{localCachePath}\\{cachePath}");
-                }
-                logger.Info("Cache cleared");
-            }*/
-        }
+        // Kept for the plugin's constructor call; the old order cache does not apply to the new site.
+        public HumbleKeysAccountClient(IWebView webView, IHumbleKeysAccountClientSettings clientSettings) : this(webView) { }
 
         public void Login()
         {
-            //webView.NavigationChanged += (s, e) =>
             webView.LoadingChanged += (s, e) =>
             {
-                if (webView.GetCurrentAddress() == libraryUrl)
+                // Keep this handler synchronous: awaiting the web view from here deadlocks Playnite.
+                var address = webView.GetCurrentAddress() ?? string.Empty;
+                if (!e.IsLoading && address.StartsWith(libraryUrl, StringComparison.OrdinalIgnoreCase))
                 {
                     webView.Close();
                 }
@@ -74,236 +57,205 @@ namespace HumbleKeys.Services
 
             webView.DeleteDomainCookies(".humblebundle.com");
             webView.DeleteDomainCookies("www.humblebundle.com");
+            webView.DeleteDomainCookies("auth.humblebundle.com");
             webView.Navigate(loginUrl);
             webView.OpenDialog();
         }
 
-
         public bool GetIsUserLoggedIn()
         {
+            webView.NavigateAndWait(sessionStatusUrl);
+            var status = webView.GetPageText() ?? string.Empty;
+            if (!status.Contains("\"status\""))
+            {
+                WriteDebug("session-status.txt", status);
+                logger.Warn("Humble session check returned an unexpected response.");
+                return false;
+            }
+            return status.Contains("\"authenticated\"");
+        }
+
+        /// <summary>
+        /// Every purchase on the Purchased tab, one Order per product (bundle, Choice month, store purchase).
+        /// </summary>
+        internal List<Order> GetLibraryOrders(bool includeChoiceMonths, CancellationToken cancellationToken = default) =>
+            GetLibrary(includeChoiceMonths, false, null, cancellationToken).Orders;
+
+        /// <summary>What one import read from the Purchased tab.</summary>
+        internal class LibrarySnapshot
+        {
+            public List<Order> Orders = new List<Order>();
+            /// <summary>DRM-free downloads with their platforms; empty unless asked for.</summary>
+            public List<DrmFreeItem> DrmFree = new List<DrmFreeItem>();
+        }
+
+        /// <summary>
+        /// Every purchase on the Purchased tab, one Order per product (bundle, Choice month, store purchase), and,
+        /// when includeDrmFree is set, every DRM-free download with its platforms. Platforms come from each item's
+        /// content page, read one at a time (Humble throttles parallel page loads) and kept in platformCache by
+        /// entitlement id, so later imports only read pages for new purchases.
+        /// </summary>
+        internal LibrarySnapshot GetLibrary(bool includeChoiceMonths, bool includeDrmFree,
+            IDictionary<string, List<string>> platformCache, CancellationToken cancellationToken = default)
+        {
+            var snapshot = new LibrarySnapshot();
             webView.NavigateAndWait(libraryUrl);
-            return webView.GetPageSource().Contains("\"gamekeys\":");
-        }
+            var source = webView.GetPageSource() ?? string.Empty;
+            if (source.Contains(loginRedirectMarker) || (webView.GetCurrentAddress() ?? string.Empty).Contains(loginRedirectMarker))
+                throw new Exception("User is not authenticated.");
 
+            // Requests go out from the library page itself: Humble's firewall blocks them from a plain HTTP client.
+            var fetch = new BrowserFetch(webView);
 
-        internal List<string> GetLibraryKeys()
-        {
-            var keysCacheFilename = $"{localCachePath}\\gamekeys.json";
-            if (preferCache)
+            var now = DateTime.UtcNow;
+            var results = new List<JObject>();
+            var groupOrders = new List<Order>();
             {
-                // Request may be cached in local filesystem to prevent spamming Humble
-                var cachedData = GetCacheContent<List<string>>(keysCacheFilename);
-                if (cachedData != null)
+                var actionId = FindFilterActionId(fetch, source);
+                var totalPages = 1;
+                for (var page = 1; page <= totalPages && page <= maxPages; page++)
                 {
-                    return cachedData;
-                }
-            }
-
-            logger.Trace("Fetching library keys from Humble Bundle");
-            webView.NavigateAndWait(libraryUrl);
-            var libSource = webView.GetPageSource();
-            var match = Regex.Match(libSource, @"""gamekeys"":\s*(\[.+\])");
-            if (!match.Success) throw new Exception("User is not authenticated.");
-                
-            var strKeys = match.Groups[1].Value;
-            logger.Trace(
-                $"Request:{libraryUrl} Content:{Serialization.ToJson(Serialization.FromJson<List<string>>(strKeys), true)}");
-            if (preferCache)
-            {
-                CreateCacheContent(keysCacheFilename,strKeys);
-            }
-            return Serialization.FromJson<List<string>>(strKeys);
-        }
-
-        string GetCacheContent(string keysCacheFilename)
-        {
-            if (!File.Exists(keysCacheFilename)) return null;
-            var streamReader = new StreamReader(new FileStream(keysCacheFilename, FileMode.Open));
-            var cacheContent = streamReader.ReadToEnd();
-            streamReader.Close();
-            return cacheContent;
-        }
-
-        T GetCacheContent<T>(string keysCacheFilename) where T : class
-        {
-            var cacheContent = GetCacheContent(keysCacheFilename);
-            return cacheContent == null ? null : Serialization.FromJson<T>(cacheContent);
-        }
-
-        void CreateCacheContent(string cacheFilename, string strCacheEntry)
-        {
-            var streamWriter = new StreamWriter(new FileStream(cacheFilename, FileMode.OpenOrCreate));
-            streamWriter.Write(strCacheEntry);
-            streamWriter.Close();
-        }
-        
-        internal IEnumerable<Order> GetOrders(List<string> gameKeys, bool includeChoiceMonths = false, CancellationToken cancellationToken = default)
-        {
-            logger.Trace($"GetOrders: Processing {gameKeys.Count} game keys");
-
-            var processedOrderCount = gameKeys.Count;
-            foreach (var key in gameKeys)
-            {
-                if (cancellationToken.IsCancellationRequested) break;
-                
-                var orderUri = string.Format(orderUrlMask, key);
-                var cacheFileName = $"{localCachePath}/order/{key}.json";
-                Order order = null;
-                bool cacheHit;
-                if (preferCache)
-                {
-                    order = GetCacheContent<Order>(cacheFileName);
-                }
-
-                if (order == null) {
-                    cacheHit = false;
-                    logger.Trace($"Fetching order details");
-                    webView.NavigateAndWait(orderUri);
-                    var strContent = webView.GetPageText();
-                    if (preferCache)
+                    if (cancellationToken.IsCancellationRequested) break;
+                    var rsc = PostFilter(fetch, actionId, page);
+                    if (!HumbleLibraryParser.TryParseLibraryPage(rsc, out var pageResults, out totalPages))
                     {
-                        CreateCacheContent(cacheFileName,strContent);
+                        WriteDebug($"purchased-page-{page}.txt", RedactKeys(rsc));
+                        if (page == 1 && !GetIsUserLoggedIn()) throw new Exception("User is not authenticated.");
+                        throw new Exception($"Humble's library list could not be read (page {page}). Response saved to {debugPath}");
                     }
-                    order = Serialization.FromJson<Order>(strContent);
+                    results.AddRange(pageResults);
+                    if (page < totalPages) Thread.Sleep(500);
                 }
-                else
+
+                if (includeChoiceMonths)
                 {
-                    cacheHit = true;
-                }
-                logger.Trace($"Request:{orderUri} {(cacheHit?"Cached ":"")}Content:{Serialization.ToJson(order, true)}");
-
-                if (string.Equals(order.product.category, subscriptionCategory, StringComparison.Ordinal) && !string.IsNullOrEmpty(order.product.choice_url) && includeChoiceMonths)
-                {
-                    AddChoiceMonthlyGames(order);
-                }
-                logger.Trace($"GetOrders: Added order {order.gamekey} with {order.tpkd_dict.all_tpks.Count} total tpks");
-                yield return order;
-            }
-
-            logger.Trace($"GetOrders: Completed processing {processedOrderCount} orders");
-        }
-
-        void AddChoiceMonthlyGames(Order order)
-        {
-            string versionCachePath;
-            if (order.product.is_subs_v2_product)
-            {
-                versionCachePath = "v2";
-            } else if (order.product.is_subs_v3_product)
-            {
-                versionCachePath = "v3";
-            }
-            else
-            {
-                versionCachePath = "unknown";
-            }
-
-            var cachePath = $"membership/{versionCachePath}/{order.product.choice_url}";
-            // if the monthly choice_url can be parsed, store the cache file in a ISO YYYY-MM file instead
-            if (DateTime.TryParse(order.product.choice_url, out var choiceDate))
-            {
-                cachePath = $"membership/{versionCachePath}/{choiceDate:yyyy-MM}";
-            }
-            var choiceUrl = $"https://www.humblebundle.com/membership/{order.product.choice_url}";
-            var strChoiceMonth = string.Empty;
-            
-            var orderCacheFilename = $"{localCachePath}/{cachePath}.json";
-            var cacheHit = false;
-            if (preferCache)
-            {
-                // Request may be cached in local filesystem to prevent spamming Humble
-                strChoiceMonth = GetCacheContent(orderCacheFilename);
-                cacheHit = !string.IsNullOrEmpty(strChoiceMonth);
-            }
-
-            if (string.IsNullOrEmpty(strChoiceMonth))
-            {
-                webView.NavigateAndWait(choiceUrl);
-                var match = Regex.Match(webView.GetPageSource(),
-                    @"<script id=""webpack-monthly-product-data"" type=""application/json"">([\s\S]*?)</script>");
-                if (match.Success)
-                {
-                    strChoiceMonth = match.Groups[1].Value;
-                    if (preferCache)
+                    foreach (var group in HumbleLibraryParser.EntitlementGroups(results))
                     {
-                        // save data into cache
-                        CreateCacheContent(orderCacheFilename, strChoiceMonth);
+                        if (cancellationToken.IsCancellationRequested) break;
+                        Thread.Sleep(500);
+                        var order = GetGroupOrder(fetch, (string)group["id"], now);
+                        if (order != null) groupOrders.Add(order);
                     }
                 }
-                else
-                {
-                    logger.Error($"Unable to obtain Choice Monthly data for entry [{order.product.choice_url}]");
-                }
-            }
 
-            if (string.IsNullOrEmpty(strChoiceMonth)) return;
-            
-            IChoiceMonth choiceMonth = null;
-            if (order.product.is_subs_v2_product)
-            {
-                choiceMonth = Serialization.FromJson<ChoiceMonthV2>(strChoiceMonth);
-                logger.Trace($"Request:{choiceUrl} {(cacheHit?"From Cache ":"")}Content:{Serialization.ToJson(choiceMonth, true)}");
-            }
-            else if (order.product.is_subs_v3_product)
-            {
-                choiceMonth = Serialization.FromJson<ChoiceMonthV3>(strChoiceMonth);
-                logger.Trace($"Request:{choiceUrl} {(cacheHit?"From Cache ":"")}Content:{Serialization.ToJson(choiceMonth, true)}");
-            }
-            else
-            {
-                logger.Error("Unknown Choice Monthly product version");
-            }
-
-            if (choiceMonth == null) return;
-            
-            // Add contentChoice to all_tpks if it doesn't already exist (all_tpks gets populated by the order if it is already redeemed)
-            // Only add to the order if the month contains redeemable games, may already have exhausted the selection count
-            var orderMachineNames = order.tpkd_dict.all_tpks.Select(tpk => tpk.machine_name).ToList();
-
-            var contentChoicesNotInOrder = choiceMonth.ContentChoices.Keys.ToList().Where(contentChoiceKey => !choiceMonth.ChoicesMade.Contains(contentChoiceKey));
-            foreach (var contentChoiceKey in contentChoicesNotInOrder)
-            {
-                // get tkpds either directly or via nested_choice_tpkds
-                Order.TpkdDict.Tpk[] orderEntries = null; 
-                var contentChoice = choiceMonth.ContentChoices[contentChoiceKey];
-                if (contentChoice.tpkds != null)
+                if (includeDrmFree)
                 {
-                    orderEntries = contentChoice.tpkds;
-                }
-                else if (contentChoice.nested_choice_tpkds != null)
-                {
-                    var nestedOrderEntries = new List<Order.TpkdDict.Tpk>();
-                    foreach (var nestedChoiceTpkd in contentChoice.nested_choice_tpkds)
+                    snapshot.DrmFree = HumbleLibraryParser.DrmFreeItems(results);
+                    var read = 0;
+                    foreach (var item in snapshot.DrmFree)
                     {
-                        nestedOrderEntries.AddRange(nestedChoiceTpkd.Value);
+                        if (platformCache != null && platformCache.TryGetValue(item.Id, out var cached) && cached != null)
+                        {
+                            item.Platforms = cached;
+                            continue;
+                        }
+                        if (cancellationToken.IsCancellationRequested) break;
+                        if (read++ > 0) Thread.Sleep(500);
+                        var platforms = GetContentPlatforms(fetch, item.Id);
+                        if (platforms == null) continue;
+                        item.Platforms = platforms;
+                        if (platformCache != null) platformCache[item.Id] = platforms;
                     }
-                    orderEntries = nestedOrderEntries.ToArray();
+                    logger.Info($"Humble library lists {snapshot.DrmFree.Count} DRM-free items; read {read} content pages");
                 }
-                else
-                {
-                    logger.Error($"Unable to retrieve tpkds for Choice Month Title:{choiceMonth.Title}");
-                }
-
-                if (orderEntries == null) continue;
-                
-                foreach (var contentChoiceTpkd in orderEntries)
-                {
-                    contentChoiceTpkd.is_virtual = true;
-                }
-
-                order.tpkd_dict.all_tpks.AddRange(orderEntries);
             }
+            logger.Info($"Humble library lists {results.Count} items");
+
+            var orders = HumbleLibraryParser.OrdersFromLibraryResults(results, now);
+            orders.AddRange(groupOrders);
+            if (!includeChoiceMonths)
+            {
+                orders = orders.Where(o => o.product.category != HumbleLibraryParser.SubscriptionCategory).ToList();
+            }
+            snapshot.Orders = orders;
+            return snapshot;
         }
 
-        internal List<Order> GetOrders(string cachePath)
+        /// <summary>
+        /// A Choice month with picks left: its games, picked or not, from /home/library/group/&lt;id&gt;.
+        /// A page that can't be read is logged and skipped, so the rest of the library still imports.
+        /// </summary>
+        static Order GetGroupOrder(BrowserFetch fetch, string groupId, DateTime nowUtc)
         {
-            var orders = new List<Order>();
-            foreach (var cacheFile in Directory.GetFiles(cachePath))
+            if (string.IsNullOrEmpty(groupId) || !GroupIdRegex.IsMatch(groupId)) return null;
+            var response = fetch.Get(groupUrlPrefix + groupId);
+            if (response.IsSuccess && HumbleLibraryParser.TryParseGroupPage(response.Text, out var item))
             {
-                orders.Add(Serialization.FromJsonFile<Order>(cacheFile));
+                return HumbleLibraryParser.OrderFromGroupPage(item, nowUtc);
             }
+            logger.Warn($"Humble Choice month {groupId} could not be read (HTTP {response.Status}); skipped. Response saved to {debugPath}");
+            WriteDebug($"group-{groupId}.txt", RedactKeys(response.Text));
+            return null;
+        }
 
-            return orders;
+        /// <summary>
+        /// The download platforms of one DRM-free item, from /home/library/content/&lt;id&gt;. Only the platform
+        /// names are read; download links are not. Returns null (and logs) when the page can't be read.
+        /// </summary>
+        static List<string> GetContentPlatforms(BrowserFetch fetch, string contentId)
+        {
+            if (string.IsNullOrEmpty(contentId) || !GroupIdRegex.IsMatch(contentId)) return null;
+            var response = fetch.Get(ContentUrlPrefix + contentId);
+            var platforms = response.IsSuccess ? HumbleLibraryParser.PlatformsFromContentPage(response.Text) : null;
+            if (platforms == null) logger.Warn($"Humble DRM-free item {contentId} could not be read (HTTP {response.Status}); skipped");
+            return platforms;
+        }
+
+        static string FindFilterActionId(BrowserFetch fetch, string pageSource)
+        {
+            foreach (var chunk in ChunkRegex.Matches(pageSource).Cast<Match>().Select(m => m.Value).Distinct())
+            {
+                var response = fetch.Get(siteUrl + chunk, "*/*");
+                var m = response.IsSuccess ? FilterActionRegex.Match(response.Text) : Match.Empty;
+                if (m.Success) return m.Groups[1].Value;
+            }
+            logger.Warn("filterUserLibrary action id not found in Humble's scripts; using the last known id");
+            return fallbackFilterActionId;
+        }
+
+        /// <summary>
+        /// One Purchased-tab page. The body is React's reply encoding of (previousState, formData): the form fields
+        /// carry the "_1_" prefix of the FormData reference "$K1", and the root field "0" must come last, because
+        /// the server resolves "$K1" as soon as it reads the root.
+        /// </summary>
+        static string PostFilter(BrowserFetch fetch, string actionId, int page)
+        {
+            var fields = new List<KeyValuePair<string, string>>
+            {
+                new KeyValuePair<string, string>("_1_requestId", "1"),
+                new KeyValuePair<string, string>("_1_query", ""),
+                new KeyValuePair<string, string>("_1_sort", "mostRecent"),
+                new KeyValuePair<string, string>("_1_cursor", (pageSize * page).ToString()),
+                new KeyValuePair<string, string>("_1_page", page.ToString()),
+                new KeyValuePair<string, string>("_1_limit", pageSize.ToString()),
+                new KeyValuePair<string, string>("_1_hideRevealed", "false"),
+                new KeyValuePair<string, string>("_1_hideExpired", "false"),
+                new KeyValuePair<string, string>("_1_dateExpires", ""),
+                new KeyValuePair<string, string>("0", "[{\"results\":[],\"pagination\":{\"page\":1,\"totalPages\":1,\"totalDocs\":0},\"success\":true},\"$K1\"]"),
+            };
+            var response = fetch.PostForm(libraryUrl, fields, new Dictionary<string, string>
+            {
+                ["Next-Action"] = actionId,
+                ["Accept"] = "text/x-component",
+            });
+            if (!response.IsSuccess) logger.Warn($"Humble library page {page}: HTTP {response.Status}");
+            return response.Text;
+        }
+
+        // Plain JSON ("keyFormatted":"...") and JSON inside a page's script strings (\"keyFormatted\":\"...\").
+        static string RedactKeys(string s) =>
+            s == null ? string.Empty : Regex.Replace(
+                Regex.Replace(s, @"""keyFormatted"":""(?:[^""\\]|\\.)*""", @"""keyFormatted"":""<redacted>"""),
+                @"\\""keyFormatted\\"":\\""[^""\\]*\\""", @"\""keyFormatted\"":\""<redacted>\""");
+
+        static void WriteDebug(string name, string content)
+        {
+            try
+            {
+                Directory.CreateDirectory(debugPath);
+                File.WriteAllText(Path.Combine(debugPath, name), content ?? string.Empty);
+            }
+            catch (Exception e) { logger.Warn(e, "Unable to write Humble Keys debug file"); }
         }
 
         public void Dispose()
